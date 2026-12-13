@@ -42,7 +42,14 @@
   const MOODS = [["great", "Баяртай"], ["ok", "Тайван"], ["tired", "Ядарсан"], ["upset", "Бухимдсан"]];
   const OFFSCREEN = [["draw", "Зураг"], ["clay", "Шавар"], ["ball", "Бөмбөг"], ["geo", "Газарзүй"], ["other", "Бусад"]];
   const REWARD_ICONS = [["glove", "Бээлий"], ["ball", "Бөмбөг"], ["socks", "Оймс"], ["timer", "Нэмэлт цаг"], ["palette", "Бүтээлч ажил"], ["gift", "Бэлэг"], ["star", "Од"]];
-  const HISTORY_DAYS = 60; // ачаалах түүхийн хугацаа
+  const HISTORY_DAYS = 120; // ачаалах түүхийн хугацаа (долоо хоног, сарын харьцуулалтад хүрэлцэнэ)
+  /* Зураг (16_photos.sql). Файл private «photos» bucket-д, харахдаа богино хугацааны signed URL. */
+  const PHOTO_KINDS = { work: "Бүтээл, зураг", task: "Даалгаврын гүйцэтгэл", lesson: "Хичээлийн ажил", activity: "Өдрийн үйл ажиллагаа", material: "Багшийн материал", parent: "Эцэг эхийн зураг" };
+  const PHOTO_KIND_SHORT = { work: "Бүтээл", task: "Даалгавар", lesson: "Хичээл", activity: "Үйл ажиллагаа", material: "Багш", parent: "Эцэг эх" };
+  const STUDENT_KINDS = ["work", "task", "lesson", "activity"];
+  const PHOTO_FILTERS = [["all", "Бүх зураг"], ["work", "Сурагчийн бүтээл"], ["task", "Даалгаврын зураг"], ["material", "Багшийн материал"], ["parent", "Эцэг эхийн зураг"]];
+  const PHOTO_MAX_INPUT = 25 * 1024 * 1024;  // утаснаас сонгох эх зургийн дээд хэмжээ (жижигрүүлэхээс өмнө)
+  const PHOTO_MAX = 5 * 1024 * 1024;         // Storage-д хадгалах дээд хэмжээ (bucket-ийн хязгаартай ижил)
 
   /* ================= 2. ОГНОО (Улаанбаатарын цагаар, сервер талын today_ub()-тэй таарна) ================= */
 
@@ -85,7 +92,7 @@
 
   function emptyDb() {
     return { students: [], tasks: [], task_logs: [], schedule: [], daily_logs: [], teacher_notes: [], day_goals: [], rewards: [], transactions: [], points: {},
-      parent_tasks: [], parent_responses: [], parents: [], parentFeature: true };
+      parent_tasks: [], parent_responses: [], parents: [], parentFeature: true, photos: [], photo_comments: [], photoFeature: true };
   }
   let db = emptyDb();
 
@@ -96,7 +103,7 @@
     if (/Failed to fetch|NetworkError|network|Load failed/i.test(msg)) return "Сервертэй холбогдож чадсангүй. Интернэтээ шалгаад дахин оролдоно уу.";
     if (code === "42501" || /row-level security|permission denied/i.test(msg)) return "Энэ үйлдлийг хийх эрх танд алга.";
     if (/JWT|expired|refresh token/i.test(msg)) return "Нэвтрэлтийн хугацаа дууссан. Дахин нэвтэрнэ үү.";
-    if (code === "23514") return "Оруулсан утга зөвшөөрөгдөх хязгаараас гарсан байна.";
+    if (code === "23514") return /[А-Яа-яЁёӨөҮү]/.test(msg) ? msg : "Оруулсан утга зөвшөөрөгдөх хязгаараас гарсан байна.";
     if (code === "23505") return "Ийм бүртгэл аль хэдийн байна.";
     return msg || "Тодорхойгүй алдаа гарлаа.";
   }
@@ -131,6 +138,26 @@
     }
   }
 
+  /** 16_photos.sql ажиллаагүй database дээр сайтын бусад хэсэг хэвийн ажиллана */
+  async function loadPhotoData() {
+    try {
+      const [photos, comments] = await Promise.all([
+        must(sb.from("photos").select("id, student_id, uploader_id, uploader_role, uploader_name, kind, task_id, description, storage_path, thumb_path, mime, size_bytes, log_date, created_at, updated_at").order("created_at", { ascending: false }).limit(1000)),
+        must(sb.from("photo_comments").select("id, photo_id, author_id, author_name, author_role, body, created_at").order("created_at", { ascending: true }).limit(3000)),
+      ]);
+      return { ok: true, photos, comments };
+    } catch (e) {
+      if (isMissingRelation(e)) return { ok: false, photos: [], comments: [] };
+      throw e;
+    }
+  }
+  /** Зөвхөн зургийн өгөгдлийг шинэчилнэ (бусад хэрэглэгчийн оруулсан зураг удахгүй харагдана) */
+  async function refreshPhotos() {
+    const r = await loadPhotoData();
+    db.photoFeature = r.ok; db.photos = r.photos; db.photo_comments = r.comments;
+  }
+  const photoSig = () => db.photos.map((p) => p.id + p.updated_at).join() + "|" + db.photo_comments.map((c) => c.id).join();
+
   async function loadData() {
     const t = today(), from = addDays(t, -HISTORY_DAYS), to = addDays(t, 1), seq = taskSeq;
     const [profiles, sps, tasks, comps, sched, logs, notes, goals, rewards, txs] = await Promise.all([
@@ -159,6 +186,8 @@
     next.transactions = txs;
     const par = await loadParentData();
     next.parentFeature = par.ok; next.parent_tasks = par.tasks; next.parent_responses = par.resp; next.parents = par.parents;
+    const ph = await loadPhotoData();
+    next.photoFeature = ph.ok; next.photos = ph.photos; next.photo_comments = ph.comments;
     // Оноог сервер бүх түүхээс тооцно
     const sums = await Promise.all(next.students.map((s) => must(sb.rpc("points_summary", { sid: s.id }))));
     next.students.forEach((s, i) => { next.points[s.id] = sums[i]; });
@@ -268,6 +297,165 @@
     },
   };
 
+  /* ---------- Зураг: бэлтгэх, Storage руу илгээх ---------- */
+  const photoErr = (text, code = "P0001") => Object.assign(new Error(text), { code });
+  const newId = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID()
+    : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (c ^ (Math.random() * 16) >> (c / 4)).toString(16)));
+  /** Хурдан шалгалт (файл сонгосон даруйд) */
+  function checkPhotoFile(f) {
+    if (!f) return "Зураг сонгоогүй байна.";
+    const isImg = /^image\//.test(f.type || "") || /\.(jpe?g|png|webp|gif|heic|heif)$/i.test(f.name || "");
+    if (!isImg) return "Зөвхөн зураг (JPG, PNG, WEBP, GIF) оруулах боломжтой.";
+    if (f.size > PHOTO_MAX_INPUT) return "Зураг хэт том байна (25 MB-аас их). Өөр зураг сонгоно уу.";
+    if (!f.size) return "Файл хоосон байна. Өөр зураг сонгоно уу.";
+    return "";
+  }
+  async function decodeImage(file) {
+    if (window.createImageBitmap) {
+      try { return await createImageBitmap(file, { imageOrientation: "from-image" }); } catch (e) { /* доорх аргаар оролдоно */ }
+    }
+    return new Promise((res, rej) => {
+      const url = URL.createObjectURL(file), im = new Image();
+      im.onload = () => { URL.revokeObjectURL(url); res(im); };
+      im.onerror = () => { URL.revokeObjectURL(url); rej(new Error("decode")); };
+      im.src = url;
+    });
+  }
+  /** Зургийг max px хүртэл жижигрүүлж JPEG болгоно (утасны том зургийг хурдан илгээх, багтаах) */
+  function toJpeg(img, max, quality) {
+    const w0 = img.width || img.naturalWidth, h0 = img.height || img.naturalHeight;
+    if (!w0 || !h0) return Promise.resolve(null);
+    const k = Math.min(1, max / Math.max(w0, h0)), c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(w0 * k)); c.height = Math.max(1, Math.round(h0 * k));
+    const ctx = c.getContext("2d");
+    if (!ctx) return Promise.resolve(null);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);   // тунгалаг PNG хар болохгүй
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    return new Promise((res) => c.toBlob((b) => res(b), "image/jpeg", quality));
+  }
+  async function prepareImage(file) {
+    const bad = checkPhotoFile(file);
+    if (bad) throw photoErr(bad);
+    let img;
+    try { img = await decodeImage(file); } catch (e) {
+      throw photoErr("Энэ зургийг уншиж чадсангүй. JPG эсвэл PNG зураг сонгоно уу (iPhone: Тохиргоо → Камер → Формат → «Most Compatible»).");
+    }
+    let full = await toJpeg(img, 1600, 0.85);
+    if (full && full.size > PHOTO_MAX) full = await toJpeg(img, 1280, 0.72);
+    const thumb = await toJpeg(img, 480, 0.78);
+    if (img.close) img.close();
+    if (!full || !thumb) throw photoErr("Зургийг боловсруулж чадсангүй. Өөр зураг сонгоно уу.");
+    if (full.size > PHOTO_MAX) throw photoErr("Зураг хэт том байна (5 MB-аас их). Өөр зураг сонгоно уу.");
+    return { full, thumb };
+  }
+  function storageError(status, msg) {
+    const m = String(msg || "");
+    if (status === 413 || /too large|exceeded|maximum allowed size/i.test(m)) return photoErr("Зураг хэт том байна (5 MB-аас их).");
+    if (status === 415 || /mime|invalid.*type/i.test(m)) return photoErr("Энэ төрлийн файл оруулах боломжгүй. Зөвхөн зураг оруулна.");
+    if (status === 409 || /already exists|duplicate/i.test(m)) return photoErr("Файл аль хэдийн байна. Дахин оролдоно уу.");
+    if (status === 401 || /jwt|expired/i.test(m)) return photoErr("Нэвтрэлтийн хугацаа дууссан. Дахин нэвтэрнэ үү.");
+    if (status === 403 || /row-level|policy|unauthorized/i.test(m)) return photoErr("Энэ сурагчид зураг оруулах эрх танд алга.", "42501");
+    if (/bucket not found/i.test(m)) return photoErr("Зургийн сан (Storage bucket) тохируулагдаагүй байна. Багшид мэдэгдэнэ үү.");
+    return photoErr(m ? `Зураг илгээж чадсангүй: ${m}` : "Зураг илгээж чадсангүй. Интернэтээ шалгаад дахин оролдоно уу.");
+  }
+  /** Нэг файлыг private bucket руу илгээнэ. Бодит хөтөч дээр XHR-ээр явцыг харуулна. Дарж бичихгүй (x-upsert: false). */
+  async function storagePut(path, blob, onProgress) {
+    const st = sb.storage;
+    if (st.url && window.XMLHttpRequest) {
+      const { data } = await sb.auth.getSession();
+      const token = data && data.session && data.session.access_token;
+      if (!token) throw photoErr("Нэвтрэлтийн хугацаа дууссан. Дахин нэвтэрнэ үү.");
+      await new Promise((res, rej) => {
+        const x = new XMLHttpRequest();
+        x.open("POST", `${st.url}/object/photos/${path}`);
+        x.setRequestHeader("Authorization", "Bearer " + token);
+        x.setRequestHeader("apikey", CFG.SUPABASE_ANON_KEY);
+        x.setRequestHeader("x-upsert", "false");
+        x.setRequestHeader("cache-control", "max-age=3600");
+        x.setRequestHeader("Content-Type", blob.type || "image/jpeg");
+        x.timeout = 120000;
+        x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+        x.onload = () => {
+          if (x.status >= 200 && x.status < 300) { onProgress(1); return res(); }
+          let m = ""; try { const j = JSON.parse(x.responseText); m = j.message || j.error || ""; } catch (e) { /* хоосон хариу */ }
+          rej(storageError(x.status, m));
+        };
+        x.onerror = () => rej(photoErr("Сервертэй холбогдож чадсангүй. Интернэтээ шалгаад дахин оролдоно уу."));
+        x.ontimeout = () => rej(photoErr("Илгээх хугацаа хэтэрлээ. Интернэт удаан байна, дахин оролдоно уу."));
+        x.send(blob);
+      });
+    } else {
+      const { error } = await st.from("photos").upload(path, blob, { contentType: blob.type || "image/jpeg", upsert: false });
+      if (error) throw storageError(Number(error.statusCode) || 0, error.message);
+      onProgress(1);
+    }
+  }
+  /** Ашиглагдахаа больсон файлыг Storage-оос арилгаж, устгах дарааллаас хасна. Амжилтгүй бол дараа дахин оролдоно. */
+  async function purgeFiles(paths) {
+    paths = paths.filter(Boolean);
+    if (!paths.length) return;
+    const { data, error } = await sb.storage.from("photos").remove(paths);
+    if (error) return;
+    const gone = (data || []).map((o) => o.name).filter((n) => paths.includes(n));
+    if (gone.length) await sb.from("photo_trash").delete().in("path", gone);
+  }
+  let trashBusy = false;
+  async function cleanupTrash() {
+    if (trashBusy || !db.photoFeature || !state.user) return;
+    trashBusy = true;
+    try {
+      const { data } = await sb.from("photo_trash").select("path").limit(50);
+      if (data && data.length) await purgeFiles(data.map((r) => r.path));
+    } catch (e) { /* дараагийн удаа дахин оролдоно */ }
+    trashBusy = false;
+  }
+  /** Хоёр файл (жижиг, том) илгээнэ. Аль нэг нь амжилтгүй бол илгээснээ буцааж устгана. */
+  async function putPair(sid, prepared, onProgress) {
+    const base = `${sid}/${newId()}`, path = base + ".jpg", thumb = base + "_t.jpg";
+    const total = prepared.full.size + prepared.thumb.size;
+    try {
+      await storagePut(thumb, prepared.thumb, (f) => onProgress((f * prepared.thumb.size) / total));
+      await storagePut(path, prepared.full, (f) => onProgress((prepared.thumb.size + f * prepared.full.size) / total));
+    } catch (e) {
+      await sb.storage.from("photos").remove([thumb, path]).catch(() => {});
+      throw e;
+    }
+    return { storage_path: path, thumb_path: thumb, mime: "image/jpeg", size_bytes: prepared.full.size };
+  }
+  Object.assign(api, {
+    /** Зураг оруулах: файл → Storage, дараа нь metadata. Metadata хадгалагдахгүй бол файлыг буцааж устгана. Оноо өгөхгүй. */
+    async uploadPhoto(sid, fields, prepared, onProgress) {
+      const f = await putPair(sid, prepared, onProgress);
+      try {
+        await must(sb.from("photos").insert({ student_id: sid, kind: fields.kind, task_id: fields.task_id, description: fields.description,
+          storage_path: f.storage_path, thumb_path: f.thumb_path, mime: f.mime, size_bytes: f.size_bytes }).select("id").single(), { rows: true });
+      } catch (e) {
+        await sb.storage.from("photos").remove([f.storage_path, f.thumb_path]).catch(() => {});
+        throw e;
+      }
+    },
+    /** Тайлбар, даалгавар, ангилал засах; prepared байвал зургийг шинэ файлаар солино (хуучныг устгана) */
+    async updatePhoto(p, fields, prepared, onProgress) {
+      const v = { ...fields };
+      let f = null;
+      if (prepared) { f = await putPair(p.student_id, prepared, onProgress); Object.assign(v, f); }
+      try {
+        await must(sb.from("photos").update(v).eq("id", p.id).select("id"), { rows: true });
+      } catch (e) {
+        if (f) await sb.storage.from("photos").remove([f.storage_path, f.thumb_path]).catch(() => {});
+        throw e;
+      }
+      if (f) await purgeFiles([p.storage_path, p.thumb_path]).catch(() => {});
+    },
+    /** Эхлээд metadata-г устгана (server файлыг устгах дараалалд нэмнэ), дараа нь Storage-оос */
+    async deletePhoto(p) {
+      await must(sb.from("photos").delete().eq("id", p.id).select("id"), { rows: true });
+      await purgeFiles([p.storage_path, p.thumb_path]).catch(() => {});
+    },
+    addPhotoComment: (photoId, body) => must(sb.from("photo_comments").insert({ photo_id: photoId, body }).select("id").single(), { rows: true }),
+    deletePhotoComment: (id) => must(sb.from("photo_comments").delete().eq("id", id).select("id"), { rows: true }),
+  });
+
   /* ================= 5. НЭВТРЭЛТ ================= */
 
   async function boot() {
@@ -316,6 +504,7 @@
     try { await loadData(); state.phase = "ready"; state.loadError = ""; }
     catch (e) { state.phase = "error"; state.loadError = friendlyError(e); }
     render();
+    if (state.phase === "ready") cleanupTrash();
   }
 
   async function signIn(role, identifier, password) {
@@ -351,7 +540,9 @@
     state.user = null; state.phase = "login"; state.notice = notice || "";
     if (sb) await sb.auth.signOut().catch(() => {});
     db = emptyDb();
-    Object.assign(ui, { loginRole: null, loginPw: "", loginError: "", drafts: {}, status: {}, errors: {}, editing: null, pickReward: null, schedule: null, open: {} });
+    closeUpload();
+    Object.assign(ui, { loginRole: null, loginPw: "", loginError: "", drafts: {}, status: {}, errors: {}, editing: null, pickReward: null, schedule: null, open: {}, viewer: null, photoFilter: {}, toast: null });
+    urlCache.clear();
     go("/login");
   }
 
@@ -384,6 +575,10 @@
     chevLeft: '<path d="m15 18-6-6 6-6"/>',
     chevRight: '<path d="m9 18 6-6-6-6"/>',
     target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>',
+    camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+    zoom: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3M11 8v6M8 11h6"/>',
+    chart: '<path d="M3 3v18h18"/><path d="M7 15v2M11 11v6M15 7v10M19 12v5"/>',
     pencil: '<path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
     trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
@@ -430,6 +625,7 @@
   const ui = {
     loginRole: null, loginId: "", loginPw: "", loginError: "", loginBusy: false, showPw: false,
     open: {}, drafts: {}, status: {}, errors: {}, editing: null, pickReward: null, schedule: null, pending: new Set(), confirm: null,
+    upload: null, viewer: null, photoFilter: {}, toast: null,
   };
   const draft = (key, fallback) => (key in ui.drafts ? ui.drafts[key] : fallback);
   const clearDrafts = (prefix) => { for (const k of Object.keys(ui.drafts)) if (k.startsWith(prefix)) delete ui.drafts[k]; };
@@ -536,9 +732,9 @@
 
   /* ---------- Shell ---------- */
   const NAV = {
-    student: [["/s", "Өнөөдөр", "sun"], ["/s/rewards", "Шагнал", "gift"], ["/s/schedule", "Хуваарь", "calendar"], ["/s/history", "Түүх", "history"]],
+    student: [["/s", "Өнөөдөр", "sun"], ["/s/photos", "Зураг", "image"], ["/s/rewards", "Шагнал", "gift"], ["/s/schedule", "Хуваарь", "calendar"], ["/s/history", "Түүх", "history"]],
     teacher: [["/t", "Сурагчид", "users"], ["/t/parents", "Эцэг эх", "heart"]],
-    guardian: [["/p", "Өнөөдөр", "sun"], ["/p/tasks", "Миний даалгавар", "checkCircle"], ["/p/week", "Долоо хоног", "clipboard"]],
+    guardian: [["/p", "Өнөөдөр", "sun"], ["/p/photos", "Зураг", "image"], ["/p/tasks", "Миний даалгавар", "checkCircle"], ["/p/week", "Долоо хоног", "clipboard"]],
   };
   function shell(user, path, content) {
     const items = NAV[user.role];
@@ -589,12 +785,12 @@
           <span class="chev">${icon("chevDown")}</span>
         </button>
         <ul class="list" id="g-${key}" ${open ? "" : "hidden"} style="padding-bottom:8px">
-          ${items.map((t) => taskRow(t, st.get(t.id) || null, editable)).join("")}
+          ${items.map((t) => taskRow(t, st.get(t.id) || null, editable, date)).join("")}
         </ul>
       </div>`;
     }).join("");
   }
-  function taskRow(t, status, editable) {
+  function taskRow(t, status, editable, date) {
     const done = status === "done", wait = ui.pending.has(t.id) ? "disabled" : "";
     const meta = [SLOTS[t.slot], t.minutes ? `${t.minutes} мин` : "", t.points ? `${t.points} оноо` : ""].filter(Boolean).join(" · ");
     return `
@@ -605,6 +801,7 @@
         <p class="task-title">${esc(t.title)}</p>
         ${t.description ? `<p class="task-desc">${esc(t.description)}</p>` : ""}
         <p class="task-meta">${meta}</p>
+        ${taskPhotoStrip(t, date)}
         ${editable ? `<div class="task-opts">
           <button type="button" class="opt-btn partial" id="par-${t.id}" data-action="task" data-id="${t.id}" data-status="${status === "partial" ? "" : "partial"}" aria-pressed="${status === "partial"}" ${wait}>Хэсэгчлэн хийсэн</button>
           <button type="button" class="opt-btn help" id="hlp-${t.id}" data-action="task" data-id="${t.id}" data-status="${status === "help" ? "" : "help"}" aria-pressed="${status === "help"}" ${wait}>Дэмжлэг хэрэгтэй</button>
@@ -818,45 +1015,98 @@
   }
 
   /* ---------- Багш: сурагчдын жагсаалт ---------- */
-  /** Сүүлийн 7 хоногийн өдөр бүрийн биелэлт (жижиг багана) */
+  /* ---------- Багш: ахицын тооцоо (бүгд database-д хадгалагдсан бүртгэлээс) ---------- */
+  /** Нэг өдрийн үзүүлэлт. Бүртгэлгүй өдрийг 0% гэж тооцохгүй: pct = null. */
+  function dayStats(s, d) {
+    const logs = db.task_logs.filter((l) => l.student_id === s.id && l.log_date === d), h = dailyLog(s.id, d), p = progress(s.id, d);
+    const taskRec = logs.length > 0;
+    return {
+      d, taskRec, rec: taskRec || !!h, h,
+      pct: taskRec ? p.pct : null, done: p.done, total: p.total, help: p.help,
+      partial: logs.filter((l) => l.status === "partial").length,
+      pts: logs.reduce((a, l) => a + (l.points || 0), 0),
+      screen: h && h.screen_minutes != null ? h.screen_minutes : null,
+      move: h && h.movement_minutes != null ? h.movement_minutes : null,
+      bed: h ? h.bed_time || null : null, wake: h ? h.wake_time || null : null,
+    };
+  }
+  /** Өдрийн үнэлгээ: биелэлтийн хувийг сурагчийн зорилготой харьцуулна */
+  function dayRating(s, st) {
+    if (!st.rec) return { k: "none", label: "Бүртгэл байхгүй" };
+    if (st.pct == null) return { k: "none", label: "Даалгавар тэмдэглээгүй" };
+    if (st.pct >= s.goal_pct) return { k: "good", label: "Зорилгод хүрсэн" };
+    if (st.pct >= 50) return { k: "mid", label: "Дунд зэрэг" };
+    return { k: "low", label: "Дэмжлэг хэрэгтэй" };
+  }
+  /** Биелэлтийн хувиар шар өнгийн түвшин: зорилгод хүрсэн → бүтэн шар, дунд → цайвар, бага → маш цайвар */
+  const pctLevel = (s, pct) => (pct == null ? "none" : pct >= s.goal_pct ? "hi" : pct >= 50 ? "mid" : "low");
+  const historyStart = () => addDays(today(), -HISTORY_DAYS);
+  /** Хугацааны нэгдсэн үзүүлэлт (from…to, хоёулаа орно). Ирээдүйн өдрийг тооцохгүй. */
+  function rangeStats(s, from, to) {
+    const t = today(), end = to > t ? t : to, days = [];
+    for (let d = from; d <= end; d = addDays(d, 1)) days.push(dayStats(s, d));
+    const tr = days.filter((x) => x.taskRec), sc = days.filter((x) => x.screen != null), mv = days.filter((x) => x.move != null);
+    const best = tr.slice().sort((a, b) => b.pct - a.pct || b.pts - a.pts || b.d.localeCompare(a.d))[0] || null;
+    return {
+      days, recDays: days.filter((x) => x.rec).length, taskDays: tr.length, covered: from >= historyStart(),
+      // Нийт биелэлт: бүх өдрийн даалгаврыг нэгтгэж (хийсэн = 1, хэсэгчлэн = 0.5) — өдрийн дундажтай ижил дүрэм
+      completion: tr.length ? Math.round(tr.reduce((a, x) => a + x.pct * x.total, 0) / Math.max(1, tr.reduce((a, x) => a + x.total, 0))) : null,
+      avgPct: tr.length ? Math.round(tr.reduce((a, x) => a + x.pct, 0) / tr.length) : null,
+      pts: tr.length ? tr.reduce((a, x) => a + x.pts, 0) : null,
+      avgPts: tr.length ? Math.round(tr.reduce((a, x) => a + x.pts, 0) / tr.length) : null,
+      avgScreen: sc.length ? Math.round(sc.reduce((a, x) => a + x.screen, 0) / sc.length) : null,
+      move: mv.length ? mv.reduce((a, x) => a + x.move, 0) : null,
+      best,
+    };
+  }
+  const dayHref = (s, d) => `#/t/student/${s.id}/day/${d}`;
+
+  /** Сүүлийн 7 хоног: өдөр бүрийн хувь, шар өнгийн түвшин; дарахад тухайн өдрийн дэлгэрэнгүй */
   function miniWeek(s) {
     const t = today();
-    return `<div class="mini-week" role="img" aria-label="Сүүлийн 7 хоногийн биелэлт">${lastDays(7, t).map((d) => {
-      const p = progress(s.id, d), x = parseDate(d);
-      return `<span class="mw-day" title="${formatShort(d)}: ${p.total ? p.pct + "%" : "—"}">
-        <span class="mw-bar"><span style="height:${p.total ? Math.max(p.pct, 4) : 0}%"${p.help ? ' class="help"' : ""}></span></span>
-        <span class="mw-lbl${d === t ? " strong" : ""}">${WEEKDAYS_SHORT[x.getUTCDay()]}</span></span>`;
+    return `<div class="mini-week" aria-label="Сүүлийн 7 хоногийн биелэлт">${lastDays(7, t).map((d) => {
+      const st = dayStats(s, d), x = parseDate(d), lv = pctLevel(s, st.pct);
+      const txt = st.pct == null ? (st.rec ? "—" : "·") : st.pct + "%";
+      return `<a class="mw-day lv-${lv}" href="${dayHref(s, d)}" aria-label="${formatShort(d)}: ${st.pct == null ? dayRating(s, st).label : st.pct + "% биелэлт"}">
+        <span class="mw-bar"><span style="height:${st.pct == null ? 0 : Math.max(st.pct, 6)}%"></span></span>
+        <span class="mw-pct num">${txt}</span>
+        <span class="mw-lbl${d === t ? " strong" : ""}">${d === t ? "Өнөө" : WEEKDAYS_SHORT[x.getUTCDay()]}</span></a>`;
     }).join("")}</div>`;
   }
   function viewTeacherHome() {
     const t = today(), list = myStudents();
-    return `${pageHead("Хариуцсан сурагчид", formatLong(t), "Өнөөдрийн биелэлт, оноо, сүүлийн 7 хоног. Дэлгэрэнгүйг сурагч дээр дарж харна.")}
+    return `${pageHead("Хариуцсан сурагчид", formatLong(t), "Өнөөдрийн биелэлт, оноо, сүүлийн 7 хоног. Өдөр дээр дарж тухайн өдрийн дэлгэрэнгүйг харна.")}
     <section class="card">${list.length ? `<ul class="list">${list.map((s) => {
       const p = progress(s.id, t), pts = points(s.id).balance, kids = db.parents.filter((x) => x.student_id === s.id).length;
-      return `<li><a class="list-row student-row" href="#/t/student/${s.id}">
-        <div class="grow">
-          <div class="row between" style="align-items:baseline;gap:4px 12px">
-            <p class="strong">${esc(s.full_name)} <span class="muted small" style="font-weight:400">${esc(s.class_name || "")}</span></p>
-            <p class="num small"><span class="tag">${pts} оноо</span></p>
-          </div>
-          <p class="num muted small" style="margin-top:4px">Өнөөдөр: ${p.total ? `${p.pct}% · ${p.done}/${p.total} хийсэн` : "Даалгаваргүй"}${p.help ? ` <span class="status help">${p.help} дэмжлэг</span>` : ""}${db.parentFeature ? ` · эцэг эх ${kids}` : ""}</p>
-          <div style="margin-top:8px">${progressBar(p.pct, s.full_name + " өнөөдрийн ахиц")}</div>
-          ${p.total || tasksOf(s.id).length ? miniWeek(s) : ""}
-        </div>${icon("chevRight")}</a></li>`;
+      const w = rangeStats(s, addDays(t, -6), t);
+      return `<li class="student-item">
+        <a class="student-link" href="#/t/student/${s.id}">
+          <div class="grow">
+            <div class="row between" style="align-items:baseline;gap:4px 12px">
+              <p class="strong">${esc(s.full_name)} <span class="muted small" style="font-weight:400">${esc(s.class_name || "")}</span></p>
+              <p class="num small"><span class="tag">${pts} оноо</span></p>
+            </div>
+            <p class="num muted small" style="margin-top:4px">Өнөөдөр: ${p.total ? `${p.pct}% · ${p.done}/${p.total} хийсэн` : "Даалгаваргүй"}${p.help ? ` <span class="status help">${p.help} дэмжлэг</span>` : ""}${db.parentFeature ? ` · эцэг эх ${kids}` : ""}${photosToday(s.id) ? ` · <span class="ph-new">${icon("image", "sm")}${photosToday(s.id)} шинэ зураг</span>` : ""}</p>
+            <div style="margin-top:8px">${progressBar(p.pct, s.full_name + " өнөөдрийн ахиц")}</div>
+          </div>${icon("chevRight")}</a>
+        ${p.total || tasksOf(s.id).length ? `<div class="student-week">
+          <div class="row between small"><span class="muted">Сүүлийн 7 хоног</span><span class="muted num">${w.avgPct == null ? "бүртгэлгүй" : `дундаж ${w.avgPct}% · +${w.pts} оноо`}</span></div>
+          ${miniWeek(s)}</div>` : ""}
+      </li>`;
     }).join("")}</ul>` : empty("Танд хариуцуулсан сурагч алга", "Сургуулийн админ таны аккаунтыг сурагчтай холбосны дараа энд харагдана.")}</section>`;
   }
 
   /* ---------- Багш: нэг сурагч ---------- */
-  const TEACHER_TABS = [["overview", "Тойм"], ["tasks", "Даалгавар"], ["schedule", "Хуваарь"], ["rewards", "Шагнал"], ["notes", "Тэмдэглэл, зорилго"], ["settings", "Тохиргоо"]];
-  function viewTeacherStudent(id, tab) {
+  const TEACHER_TABS = [["overview", "Тойм"], ["photos", "Зураг"], ["tasks", "Даалгавар"], ["schedule", "Хуваарь"], ["rewards", "Шагнал"], ["notes", "Тэмдэглэл, зорилго"], ["settings", "Тохиргоо"]];
+  function viewTeacherStudent(id, tab, params = new URLSearchParams()) {
     const s = getStudent(id);
     if (!s) return `<div class="card">${empty("Сурагч олдсонгүй", 'Энэ сурагч танд хариуцуулагдаагүй байна. <a href="#/t">Жагсаалт руу буцах</a>')}</div>`;
-    const panel = { overview: tOverview, tasks: tTasks, schedule: tSchedule, rewards: tRewards, notes: tNotes, settings: tSettings }[tab] || tOverview;
+    const panel = { overview: tOverview, photos: tPhotos, tasks: tTasks, schedule: tSchedule, rewards: tRewards, notes: tNotes, settings: tSettings }[tab] || tOverview;
     return `<a class="back" href="#/t">${icon("chevLeft", "sm")}Сурагчид</a>
       ${pageHead(s.full_name, "", esc(s.class_name || "51 дүгээр сургууль"))}
       <div class="pills" role="tablist" aria-label="Сурагчийн хэсгүүд">${TEACHER_TABS.map(([k, label]) =>
         `<button type="button" class="pill-btn" role="tab" id="tab-${k}" aria-selected="${tab === k}" data-action="tab" data-tab="${k}">${label}</button>`).join("")}</div>
-      <div role="tabpanel">${panel(s)}</div>`;
+      <div role="tabpanel">${panel(s, params)}</div>`;
   }
 
   function seedCard(s) {
@@ -867,7 +1117,7 @@
       ${ui.status.seed && ui.status.seed.ok === false ? `<div style="padding:0 20px 20px">${errorAlert(ui.status.seed.text)}</div>` : ""}</section>`;
   }
 
-  function tOverview(s) {
+  function tOverview(s, params = new URLSearchParams()) {
     const t = today(), p = progress(s.id, t), note = studentNote(s.id, t);
     if (!tasksOf(s.id, true).length) return seedCard(s);
     const helps = db.task_logs.filter((l) => l.student_id === s.id && l.status === "help" && l.log_date >= addDays(t, -6)).sort((a, b) => b.log_date.localeCompare(a.log_date));
@@ -883,11 +1133,176 @@
       <section class="card"><div class="card-head"><div><h2>Дэмжлэг хэрэгтэй гэж тэмдэглэсэн</h2><p>Сүүлийн 7 хоног</p></div></div>
         ${helps.length ? `<ul class="list card-body">${helps.map((h) => `<li class="list-row"><span class="grow">${esc(title(h.task_id))}</span><span class="num muted small">${formatShort(h.log_date)}</span></li>`).join("")}</ul>`
           : '<p class="muted" style="padding:8px 20px 20px;font-size:15px">Дэмжлэг хүссэн даалгавар алга.</p>'}</section>
-      <section class="card"><div class="card-head"><div><h2>Долоо хоног</h2><p>Дэлгэц, хөдөлгөөнийг сурагч эсвэл эцэг эх гараар оруулна</p></div></div><div class="card-body">${weekTable(s)}</div></section>
+      ${weekCard(s, params)}
       <section class="card"><div class="card-head"><div><h2>Өдрийн бүртгэл</h2><p>${formatLong(t)}</p></div></div><div style="margin-top:4px">${dailySummary(s, t)}</div></section>
       ${db.parentFeature ? parentsCard(s) : ""}
     </div>`;
   }
+  /* ---------- Багш: долоо хоног, үзүүлэлт ---------- */
+  /** Харьцуулалт: up = өсөх нь сайн эсэх. pp = хувийн зөрүү (пункт), бусад нь харьцангуй % */
+  function delta(cur, prev, { up = true, pp = false } = {}) {
+    if (cur == null || prev == null) return '<span class="muted">харьцуулах бүртгэлгүй</span>';
+    if (!pp && prev === 0) return cur === 0 ? '<span class="muted">өөрчлөлтгүй</span>' : '<span class="muted">өмнө нь 0</span>';
+    const v = pp ? cur - prev : Math.round(((cur - prev) / prev) * 100);
+    if (v === 0) return '<span class="muted">өөрчлөлтгүй</span>';
+    const good = (v > 0) === up;
+    // Энгийн бичлэг: «12%-иар өссөн» / «1%-иар буурсан» (биелэлтийн хувьд хоёр хувийн зөрүү)
+    return `<span class="delta ${good ? "good" : "bad"}">${v > 0 ? "▲" : "▼"} ${Math.abs(v)}%-иар ${v > 0 ? "өссөн" : "буурсан"}</span>`;
+  }
+  const fmtPct = (v) => (v == null ? "—" : v + "%");
+  const fmtPts = (v) => (v == null ? "—" : v + " оноо");
+  const fmtMove = (v) => (v == null ? "—" : fmtMinutes(v));
+  function weekRow(s, d) {
+    const st = dayStats(s, d), t = today(), r = dayRating(s, st), over = st.screen != null && st.screen > s.screen_limit_min;
+    return `<li><a class="day-row${st.rec ? "" : " no-rec"}" href="${dayHref(s, d)}">
+      <span class="dr-date"><span class="strong">${d === t ? "Өнөөдөр" : formatShort(d)}</span>${d === t ? `<span class="muted small">${formatShort(d)}</span>` : ""}</span>
+      ${st.rec ? `<span class="dr-pct">${st.pct == null ? `<span class="muted small">${r.label}</span>` : `<span class="pct-bar lv-${pctLevel(s, st.pct)}"><span style="width:${st.pct}%"></span></span><span class="num small">${st.pct}%</span>`}</span>
+        <span class="dr-m"><span class="muted xs">Дэлгэц</span><span class="num${over ? " warn-text strong" : ""}">${fmtMinutes(st.screen)}</span></span>
+        <span class="dr-m"><span class="muted xs">Хөдөлгөөн</span><span class="num">${fmtMove(st.move)}</span></span>
+        <span class="dr-m"><span class="muted xs">Унтсан</span><span class="num">${st.bed || "—"}</span></span>`
+      : `<span class="dr-none muted">Бүртгэл байхгүй</span>`}
+      ${icon("chevRight", "sm")}</a></li>`;
+  }
+  function weekChart(s, cur, prev) {
+    const W = 320, H = 150, top = 12, base = 112, gw = W / 7, bw = 13;
+    const y = (v) => base - ((base - top) * v) / 100;
+    const goalY = y(s.goal_pct);
+    const bars = cur.days.map((c, i) => {
+      const p = prev.days[i], x = i * gw + gw / 2, lbl = WEEKDAYS_SHORT[parseDate(c.d).getUTCDay()];
+      const bar = (st, dx, cls) => st && st.pct != null
+        ? `<rect class="${cls}" x="${x + dx}" y="${y(st.pct)}" width="${bw}" height="${base - y(st.pct)}" rx="3"><title>${formatShort(st.d)}: ${st.pct}%</title></rect>`
+        : `<rect class="${cls} empty" x="${x + dx}" y="${base - 2}" width="${bw}" height="2" rx="1"><title>${st ? formatShort(st.d) : ""}: бүртгэлгүй</title></rect>`;
+      return `${bar(p, -bw - 1, "c-prev")}${bar(c, 1, "c-cur")}<text x="${x}" y="${base + 18}" text-anchor="middle" class="c-lbl">${lbl}</text>`;
+    }).join("");
+    return `<svg class="wchart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Энэ ба өмнөх долоо хоногийн өдөр бүрийн биелэлт">
+      ${[0, 50, 100].map((v) => `<line x1="0" x2="${W}" y1="${y(v)}" y2="${y(v)}" class="c-grid"/><text x="0" y="${y(v) - 3}" class="c-axis">${v}%</text>`).join("")}
+      <line x1="0" x2="${W}" y1="${goalY}" y2="${goalY}" class="c-goal"/><text x="${W}" y="${goalY - 4}" text-anchor="end" class="c-axis">зорилго ${s.goal_pct}%</text>
+      ${bars}</svg>
+      <div class="legend small"><span><i class="lg cur"></i>Сонгосон долоо хоног</span><span><i class="lg prev"></i>Өмнөх долоо хоног</span></div>`;
+  }
+  function statsPanel(s, end) {
+    const cur = rangeStats(s, addDays(end, -6), end), prev = rangeStats(s, addDays(end, -13), addDays(end, -7));
+    const e = parseDate(end), mStart = end.slice(0, 8) + "01";
+    const pm = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth() - 1, 1)), pmLast = new Date(Date.UTC(e.getUTCFullYear(), e.getUTCMonth(), 0)).getUTCDate();
+    const pmStart = pm.toISOString().slice(0, 10), pmEnd = pmStart.slice(0, 8) + String(Math.min(e.getUTCDate(), pmLast)).padStart(2, "0");
+    const mc = rangeStats(s, mStart, end), mp = rangeStats(s, pmStart, pmEnd);
+    const kpi = (k, v, sub = "") => `<div class="kpi"><p class="kpi-k">${k}</p><p class="kpi-v num">${v}</p>${sub ? `<p class="kpi-s">${sub}</p>` : ""}</div>`;
+    const cmpRow = (k, a, b, o) => `<li class="cmp-row"><span>${k}</span><span class="num muted small">${a} · өмнө ${b}</span>${delta(o.c, o.p, o)}</li>`;
+    const mName = (d) => `${parseDate(d).getUTCMonth() + 1}/${parseDate(d).getUTCDate()}`;
+    return `<div class="stats-panel" id="week-stats">
+      <h3 class="sp-h">Энэ долоо хоног <span class="muted small">${mName(addDays(end, -6))} – ${mName(end)}</span></h3>
+      ${cur.taskDays ? `<div class="kpis">
+        ${kpi("Нийт биелэлт", fmtPct(cur.completion), `${cur.days.reduce((a, x) => a + (x.taskRec ? x.done : 0), 0)} даалгавар хийсэн`)}
+        ${kpi("Өдрийн дундаж", fmtPct(cur.avgPct), `${cur.taskDays} өдөр бүртгэлтэй`)}
+        ${kpi("Авсан оноо", cur.pts ?? "—", "даалгавраас")}
+        ${kpi("Дэлгэц, дундаж", cur.avgScreen == null ? "—" : fmtMinutes(cur.avgScreen), `хязгаар ${fmtMinutes(s.screen_limit_min)}`)}
+        ${kpi("Хөдөлгөөн, нийт", fmtMove(cur.move))}
+        ${kpi("Хамгийн сайн өдөр", cur.best ? formatShort(cur.best.d) : "—", cur.best ? `${cur.best.pct}% · +${cur.best.pts} оноо` : "")}
+      </div>` : '<p class="muted" style="font-size:15px">Энэ долоо хоногт даалгаврын бүртгэл алга.</p>'}
+      <h3 class="sp-h">Өмнөх долоо хоногтой харьцуулахад</h3>
+      <ul class="cmp">
+        ${cmpRow("Өдрийн дундаж биелэлт", fmtPct(cur.avgPct), fmtPct(prev.avgPct), { c: cur.avgPct, p: prev.avgPct, pp: true })}
+        ${cmpRow("Хөдөлгөөн, нийт", fmtMove(cur.move), fmtMove(prev.move), { c: cur.move, p: prev.move })}
+        ${cmpRow("Дэлгэц, өдрийн дундаж", cur.avgScreen == null ? "—" : fmtMinutes(cur.avgScreen), prev.avgScreen == null ? "—" : fmtMinutes(prev.avgScreen), { c: cur.avgScreen, p: prev.avgScreen, up: false })}
+        ${cmpRow("Өдрийн дундаж оноо", cur.avgPts ?? "—", prev.avgPts ?? "—", { c: cur.avgPts, p: prev.avgPts })}
+      </ul>
+      ${prev.covered ? "" : '<p class="muted xs">Өмнөх долоо хоногийн зарим өдөр ачаалсан түүхээс өмнө байна.</p>'}
+      <h3 class="sp-h">Өдөр бүрийн биелэлт</h3>
+      ${weekChart(s, cur, prev)}
+      <h3 class="sp-h">Сарын харьцуулалт <span class="muted small">${mName(mStart)}–${mName(end)} ба ${mName(pmStart)}–${mName(pmEnd)}</span></h3>
+      <ul class="cmp">
+        ${cmpRow("Дундаж биелэлт", fmtPct(mc.avgPct), fmtPct(mp.avgPct), { c: mc.avgPct, p: mp.avgPct, pp: true })}
+        ${cmpRow("Авсан оноо", fmtPts(mc.pts), fmtPts(mp.pts), { c: mc.pts, p: mp.pts })}
+        ${cmpRow("Хөдөлгөөн, нийт", fmtMove(mc.move), fmtMove(mp.move), { c: mc.move, p: mp.move })}
+        ${cmpRow("Дэлгэц, өдрийн дундаж", mc.avgScreen == null ? "—" : fmtMinutes(mc.avgScreen), mp.avgScreen == null ? "—" : fmtMinutes(mp.avgScreen), { c: mc.avgScreen, p: mp.avgScreen, up: false })}
+      </ul>
+      ${mp.covered ? "" : '<p class="muted xs">Өмнөх сарын зарим өдөр ачаалсан түүхээс өмнө байна.</p>'}
+      <p class="muted xs" style="margin-top:12px">Бүх тоо database-д хадгалагдсан бүртгэлээс тооцогдоно. Бүртгэлгүй өдрийг дундажид оруулахгүй. Биелэлт: хийсэн = 1, хэсэгчлэн = 0.5.</p>
+    </div>`;
+  }
+  function weekCard(s, params) {
+    const t = today(), maxW = Math.floor(HISTORY_DAYS / 7) - 1;
+    const w = Math.min(Math.max(parseInt(params.get("w") || "0", 10) || 0, 0), maxW), end = addDays(t, -7 * w);
+    const more = Math.min(Math.max(parseInt(params.get("n") || "0", 10) || 0, 0), maxW), showStats = params.get("stats") === "1";
+    const q = (o) => { const p = new URLSearchParams({ tab: "overview" }); const v = { w, n: more, stats: showStats ? 1 : 0, ...o };
+      if (v.w) p.set("w", v.w); if (v.n) p.set("n", v.n); if (v.stats) p.set("stats", "1"); return `#/t/student/${s.id}?${p}`; };
+    const from = addDays(end, -6), mName = (d) => `${parseDate(d).getUTCMonth() + 1}/${parseDate(d).getUTCDate()}`;
+    const days = [], last = addDays(end, -7 * (1 + more) + 1);
+    for (let d = end; d >= last && d >= historyStart(); d = addDays(d, -1)) days.push(d);
+    return `<section class="card week-card" id="week">
+      <div class="card-head">
+        <div><h2>Долоо хоног</h2><p class="num">${w === 0 ? "Энэ долоо хоног" : `${w} долоо хоногийн өмнө`} · ${mName(from)} – ${mName(end)}</p></div>
+        <a class="btn btn-secondary btn-sm stats-btn" href="${q({ stats: showStats ? 0 : 1 })}" aria-expanded="${showStats}" aria-controls="week-stats">${icon("chart", "sm")}Үзүүлэлт</a>
+      </div>
+      <nav class="week-nav" aria-label="Долоо хоног солих">
+        ${w < maxW ? `<a class="btn btn-ghost btn-sm" href="${q({ w: w + 1, n: 0 })}">${icon("chevLeft", "sm")}Өмнөх</a>` : '<span class="btn btn-ghost btn-sm" aria-disabled="true">' + icon("chevLeft", "sm") + "Өмнөх</span>"}
+        <a class="btn btn-ghost btn-sm${w === 0 ? " is-current" : ""}" href="${q({ w: 0, n: 0 })}" ${w === 0 ? 'aria-current="true"' : ""}>Энэ долоо хоног</a>
+        ${w > 0 ? `<a class="btn btn-ghost btn-sm" href="${q({ w: w - 1, n: 0 })}">Дараагийн${icon("chevRight", "sm")}</a>` : '<span class="btn btn-ghost btn-sm" aria-disabled="true" title="Ирээдүйн өдрүүдэд бүртгэл байхгүй">Дараагийн' + icon("chevRight", "sm") + "</span>"}
+      </nav>
+      ${showStats ? statsPanel(s, end) : ""}
+      <ul class="list card-body day-list">${days.map((d, i) => (i && i % 7 === 0 ? `<li class="week-sep muted xs">${mName(addDays(d, -6))} – ${mName(d)}</li>` : "") + weekRow(s, d)).join("")}</ul>
+      ${last > historyStart() ? `<div class="week-more"><a class="btn btn-secondary btn-sm" href="${q({ n: more + 1 })}">Өмнөх 7 хоногийг нэмж харах</a></div>`
+        : '<p class="muted xs week-more">Сүүлийн ' + HISTORY_DAYS + " хоногийн түүх харагдана.</p>"}
+    </section>`;
+  }
+
+  /* ---------- Багш: нэг өдрийн дэлгэрэнгүй ---------- */
+  function viewTeacherDay(id, d) {
+    const s = getStudent(id);
+    if (!s) return `<div class="card">${empty("Сурагч олдсонгүй", 'Энэ сурагч танд хариуцуулагдаагүй байна. <a href="#/t">Жагсаалт руу буцах</a>')}</div>`;
+    const t = today();
+    if (d > t) return `<a class="back" href="#/t/student/${s.id}">${icon("chevLeft", "sm")}${esc(s.full_name)}</a><div class="card">${empty("Ирээдүйн өдөр", "Энэ өдрийн бүртгэл хараахан үүсээгүй.")}</div>`;
+    const st = dayStats(s, d), r = dayRating(s, st), h = st.h, sm = statusMap(s.id, d);
+    const logs = db.task_logs.filter((l) => l.student_id === s.id && l.log_date === d);
+    const extra = logs.filter((l) => !tasksOf(s.id).some((x) => x.id === l.task_id)).map((l) => db.tasks.find((x) => x.id === l.task_id)).filter(Boolean);
+    const tasks = tasksOf(s.id).concat(extra);
+    const notes = db.teacher_notes.filter((n) => n.student_id === s.id && n.log_date === d).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    const pResp = db.parent_responses.filter((x) => x.comment && dateOfTsLocal(x.done_at || x.updated_at) === d && db.parent_tasks.some((pt) => pt.id === x.task_id && pt.student_id === s.id));
+    const goal = dayGoal(s.id, d), note = h ? h.note : "";
+    const byGuardian = h && h.updated_by && db.parents.some((x) => x.parent_id === h.updated_by);
+    const prevD = addDays(d, -1), nextD = addDays(d, 1);
+    const kpi = (k, v, sub = "") => `<div class="kpi"><p class="kpi-k">${k}</p><p class="kpi-v num">${v}</p>${sub ? `<p class="kpi-s">${sub}</p>` : ""}</div>`;
+    const missing = st.taskRec ? st.total - st.done : null;
+    return `<a class="back" href="#/t/student/${s.id}">${icon("chevLeft", "sm")}${esc(s.full_name)}</a>
+      <header class="page-head day-head">
+        <div><h1>${d === t ? "Өнөөдөр · " : ""}${formatLong(d)}</h1></div>
+        <nav class="day-nav" aria-label="Өдөр солих">
+          ${prevD >= historyStart() ? `<a class="icon-btn" href="${dayHref(s, prevD)}" aria-label="Өмнөх өдөр">${icon("chevLeft")}</a>` : ""}
+          ${nextD <= t ? `<a class="icon-btn" href="${dayHref(s, nextD)}" aria-label="Дараагийн өдөр">${icon("chevRight")}</a>` : ""}
+        </nav>
+      </header>
+      <div class="stack">
+        <section class="card card-pad">
+          <div class="row between" style="align-items:center"><h2 style="font-size:17px">Өдрийн үнэлгээ</h2><span class="rating r-${r.k}">${r.label}</span></div>
+          ${st.rec ? `<div class="kpis" style="margin-top:16px">
+            ${kpi("Биелэлт", fmtPct(st.pct), `зорилго ${s.goal_pct}%`)}
+            ${kpi("Хийсэн", st.taskRec ? `${st.done}/${st.total}` : "—", st.partial ? `${st.partial} хэсэгчлэн` : "")}
+            ${kpi("Дутуу", missing == null ? "—" : missing, st.help ? `${st.help} дэмжлэг хэрэгтэй` : "")}
+            ${kpi("Авсан оноо", st.taskRec ? "+" + st.pts : "—", "даалгавраас")}
+          </div>
+          ${st.pct != null ? `<div style="margin-top:16px">${progressBar(st.pct, "Өдрийн биелэлт")}</div>` : ""}`
+          : '<p class="muted" style="margin-top:12px;font-size:15px">Энэ өдөр даалгавар тэмдэглээгүй, өдрийн бүртгэл ч бөглөөгүй байна.</p>'}
+        </section>
+        ${tasks.length ? `<section class="card"><div class="card-head"><div><h2>Даалгавар</h2><p>${st.taskRec ? `${st.done} хийсэн · ${st.partial} хэсэгчлэн · ${st.help} дэмжлэг · ${st.total - st.done - st.partial - st.help} тэмдэглээгүй` : "Энэ өдөр тэмдэглэгдээгүй"}</p></div></div>
+          <ul class="list card-body">${CATEGORIES.filter((c) => tasks.some((x) => x.category === c.id)).map((c) => `<li class="day-cat muted xs">${c.label}</li>` + tasks.filter((x) => x.category === c.id).map((x) => {
+            const l = logs.find((y) => y.task_id === x.id);
+            return `<li class="list-row"><span class="grow">${esc(x.title)}${x.active ? "" : ' <span class="muted xs">(одоо зогссон)</span>'}</span>${statusPill(sm.get(x.id))}<span class="num muted small day-pts">${l && l.points ? "+" + l.points : ""}</span></li>`;
+          }).join("")).join("")}</ul></section>` : ""}
+        <section class="card"><div class="card-head"><div><h2>Өдрийн бүртгэл</h2><p>Дэлгэц, хөдөлгөөн, нойрыг сурагч эсвэл эцэг эх гараар оруулна</p></div></div>
+          <div style="margin-top:4px">${dailySummary(s, d)}</div></section>
+        ${dayPhotos(s, d)}
+        ${goal ? `<section class="card card-pad"><p class="muted small">Өдрийн зорилго</p><p style="margin-top:4px">${esc(goal)}</p></section>` : ""}
+        <section class="card"><div class="card-head"><div><h2>Тэмдэглэл</h2><p>Сурагч, эцэг эх, багш</p></div></div>
+          <div class="card-body notes-day">
+            ${note ? `<div class="nd"><p class="muted xs">Сурагчийн тэмдэглэл</p><p>${esc(note)}</p></div>` : ""}
+            ${h && h.sleep_note ? `<div class="nd"><p class="muted xs">${byGuardian ? "Эцэг эхийн ажиглалт" : "Нойр, ажиглалт"}</p><p>${esc(h.sleep_note)}</p></div>` : ""}
+            ${pResp.map((x) => `<div class="nd"><p class="muted xs">Эцэг эх · «${esc(db.parent_tasks.find((pt) => pt.id === x.task_id).title)}»</p><p>${esc(x.comment)}</p></div>`).join("")}
+            ${notes.map((n) => `<div class="nd"><p class="muted xs">Багшийн тэмдэглэл${n.share_with_parent ? "" : " · зөвхөн багшид"}</p><p>${esc(n.body)}</p></div>`).join("")}
+            ${!note && !(h && h.sleep_note) && !pResp.length && !notes.length ? '<p class="muted" style="font-size:15px">Энэ өдөр тэмдэглэл бичигдээгүй.</p>' : ""}
+          </div></section>
+      </div>`;
+  }
+
   function parentsCard(s) {
     const ps = db.parents.filter((x) => x.student_id === s.id);
     return `<section class="card"><div class="card-head"><div><h2>Эцэг эх / асран хамгаалагч</h2><p>${ps.length ? "Тэдэнд өгсөн даалгаврыг «Эцэг эх» хэсгээс удирдана" : "Холбогдоогүй"}</p></div>
@@ -934,7 +1349,8 @@
           <ul class="list card-body">${items.map((t) => `<li>${ui.editing === "task:" + t.id ? `<div class="card-pad">${taskForm(s, t)}</div>` : `
             <div class="list-row admin-row"${t.active ? "" : ' style="opacity:.6"'}>
               <div class="grow"><p class="strong">${esc(t.title)}${t.active ? "" : ' <span class="muted small" style="font-weight:400">· түр зогссон</span>'}</p>
-                <p class="muted small">${SLOTS[t.slot]}${t.minutes ? ` · ${t.minutes} мин` : ""} · ${t.points} оноо</p></div>
+                <p class="muted small">${SLOTS[t.slot]}${t.minutes ? ` · ${t.minutes} мин` : ""} · ${t.points} оноо${taskPhotoCount(t)}</p></div>
+              ${db.photoFeature ? `<button type="button" class="icon-btn" id="tph-${t.id}" data-action="photo-new" data-sid="${s.id}" data-task="${t.id}" aria-label="${esc(t.title)}: жишээ зураг, материал хавсаргах" title="Жишээ зураг хавсаргах">${icon("camera", "sm")}</button>` : ""}
               <button type="button" class="icon-btn" id="ed-${t.id}" data-action="edit" data-key="task:${t.id}" aria-label="${esc(t.title)} засах">${icon("pencil", "sm")}</button>
               <button type="button" class="btn btn-ghost btn-sm" data-action="toggle-task" data-id="${t.id}" ${dis("taskToggle")}>${t.active ? "Түр зогсоох" : "Сэргээх"}</button>
               <button type="button" class="icon-btn danger" id="del-${t.id}" data-action="ask-delete-task" data-id="${t.id}" aria-label="${esc(t.title)} устгах" ${dis("taskToggle")}>${icon("trash", "sm")}</button>
@@ -1223,6 +1639,261 @@
     </div>`;
   }
 
+  /* ---------- Зураг: цомог, дэлгэрэнгүй, оруулах цонх ---------- */
+  const ROLE_NAME = { student: "Сурагч", teacher: "Багш", guardian: "Эцэг эх", admin: "Админ" };
+  const urlCache = new Map();          // storage зам → { url, exp } (signed URL, 1 цаг)
+  const urlFailed = new Set(), urlInflight = new Set();
+  const photoUrl = (path) => { const c = urlCache.get(path); return c && c.exp > Date.now() ? c.url : ""; };
+  const photosOf = (sid) => db.photos.filter((p) => p.student_id === sid).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  const commentsOf = (pid) => db.photo_comments.filter((c) => c.photo_id === pid);
+  const photosToday = (sid) => db.photoFeature ? db.photos.filter((p) => p.student_id === sid && p.uploader_role !== "teacher" && p.log_date === today()).length : 0;
+  function photoMatch(p, f) {
+    if (f === "work") return p.uploader_role === "student" && p.kind !== "task" && !p.task_id;
+    if (f === "task") return p.uploader_role !== "teacher" && (p.kind === "task" || !!p.task_id);
+    if (f === "material") return p.kind === "material";
+    if (f === "parent") return p.kind === "parent";
+    return true;
+  }
+  const photoAlt = (p) => `${PHOTO_KINDS[p.kind] || "Зураг"}${p.description ? ": " + p.description : ""} · ${p.uploader_name || ROLE_NAME[p.uploader_role]}`;
+  const photoImg = (path, alt, cls = "") => {
+    const u = photoUrl(path);
+    return `<img class="${cls}" data-path="${esc(path)}" alt="${esc(alt)}" decoding="async"${cls.includes("full") ? "" : ' loading="lazy"'}${u ? ` src="${esc(u)}"` : ""}>`;
+  };
+  /** Зургийн төлөв: ачаалагдсан / ачаалж байна / алдаа (viewer-т spinner, «Дахин оролдох») */
+  function markImg(img) {
+    const p = img.dataset.path, broken = urlFailed.has(p) && !photoUrl(p);
+    const loaded = !broken && !!img.getAttribute("src") && img.complete && img.naturalWidth > 0;
+    img.closest(".ph-media")?.classList.toggle("is-loaded", loaded);
+    img.closest(".ph-media")?.classList.toggle("ph-broken", broken);
+    img.closest(".viewer-stage")?.classList.toggle("is-broken", broken);
+  }
+  // Зураг татагдаж дуусах, эсвэл татагдахгүй (хугацаа дууссан холбоос г.м.) үед
+  document.addEventListener("load", (ev) => { const t = ev.target; if (t && t.tagName === "IMG" && t.dataset.path) markImg(t); }, true);
+  document.addEventListener("error", (ev) => {
+    const t = ev.target;
+    if (!t || t.tagName !== "IMG" || !t.dataset.path || !t.getAttribute("src")) return;
+    urlCache.delete(t.dataset.path); urlFailed.add(t.dataset.path); t.removeAttribute("src");
+    app.querySelectorAll("img[data-path]").forEach((i) => { if (i.dataset.path === t.dataset.path) { i.removeAttribute("src"); markImg(i); } });
+  }, true);
+  /** Дэлгэц дээрх зургуудад signed URL авч өгнө (нэг удаагийн хүсэлтээр, кэштэй) */
+  async function hydratePhotos() {
+    if (!sb || !sb.storage) return;
+    const apply = () => app.querySelectorAll("img[data-path]").forEach((img) => {
+      const p = img.dataset.path, u = photoUrl(p);
+      if (u && img.getAttribute("src") !== u) img.src = u;
+      markImg(img);
+    });
+    apply();
+    const need = [...new Set([...app.querySelectorAll("img[data-path]")].map((i) => i.dataset.path))]
+      .filter((p) => !photoUrl(p) && !urlInflight.has(p) && !urlFailed.has(p));
+    if (!need.length) return;
+    need.forEach((p) => urlInflight.add(p));
+    try {
+      const { data, error } = await sb.storage.from("photos").createSignedUrls(need, 3600);
+      if (error) throw error;
+      const got = new Set();
+      for (const r of data || []) if (r && r.signedUrl && !r.error) { urlCache.set(r.path, { url: r.signedUrl, exp: Date.now() + 50 * 60 * 1000 }); got.add(r.path); }
+      need.filter((p) => !got.has(p)).forEach((p) => urlFailed.add(p));
+    } catch (e) {
+      need.forEach((p) => urlFailed.add(p));
+      setTimeout(() => { need.forEach((p) => urlFailed.delete(p)); }, 15000);   // сүлжээний алдаа бол дараа дахин оролдоно
+    }
+    need.forEach((p) => urlInflight.delete(p));
+    apply();
+  }
+  const photoOff = (who) => `<div class="card">${empty("Зургийн хэсэг идэвхжээгүй байна", who === "teacher"
+    ? "Supabase → SQL Editor-т <code>supabase/setup/16_photos.sql</code>-ийг ажиллуулсны дараа энд харагдана. Одоо байгаа өгөгдөлд нөлөөлөхгүй."
+    : "Багш тохиргоог хийсний дараа энд зураг оруулж, харах боломжтой болно.")}</div>`;
+
+  function photoGrid(list, { sm = false } = {}) {
+    const ids = list.map((p) => p.id).join(",");
+    return `<ul class="ph-grid${sm ? " sm" : ""}">${list.map((p) => {
+      const cc = commentsOf(p.id).length, task = p.task_id && db.tasks.find((t) => t.id === p.task_id);
+      return `<li><button type="button" class="ph-tile" data-action="photo-open" data-id="${p.id}" data-list="${ids}" aria-label="${esc(photoAlt(p))}, ${formatShort(dateOfTs(p.created_at))}">
+        <span class="ph-media">${photoImg(p.thumb_path || p.storage_path, "")}</span>
+        <span class="ph-badge k-${p.kind}">${PHOTO_KIND_SHORT[p.kind] || "Зураг"}</span>
+        ${cc ? `<span class="ph-cc">${icon("message", "sm")}${cc}</span>` : ""}
+        ${sm ? "" : `<span class="ph-cap">${task ? esc(task.title) : formatShort(dateOfTs(p.created_at))}</span>`}
+      </button></li>`;
+    }).join("")}</ul>`;
+  }
+  /** Сурагчийн зургийн цомог: шүүлт, grid, «+ Зураг оруулах» */
+  function photoAlbum(s, { title = "Зургийн цомог", sub = "" } = {}) {
+    if (!db.photoFeature) return photoOff(state.user.role);
+    const f = ui.photoFilter[s.id] || "all", all = photosOf(s.id), list = all.filter((p) => photoMatch(p, f));
+    const cnt = (k) => all.filter((p) => photoMatch(p, k)).length;
+    return `<section class="card album" aria-labelledby="alb-${s.id}">
+      <div class="card-head"><div><h2 id="alb-${s.id}">${title}</h2><p>${sub || `${all.length} зураг · сүүлд оруулсан нь эхэндээ`}</p></div>
+        <button type="button" class="btn btn-primary btn-sm" id="ph-add-${s.id}" data-action="photo-new" data-sid="${s.id}">${icon("plus", "sm")}Зураг оруулах</button></div>
+      <div class="ph-filters" role="group" aria-label="Зураг шүүх">${PHOTO_FILTERS.map(([k, l]) =>
+        `<button type="button" class="pill-btn outlined" data-action="photo-filter" data-sid="${s.id}" data-f="${k}" aria-pressed="${f === k}">${l}<span class="num">${cnt(k)}</span></button>`).join("")}</div>
+      <div class="album-body">${list.length ? photoGrid(list) : all.length
+        ? `<p class="muted ph-empty">Энэ ангилалд зураг алга.</p>`
+        : `<button type="button" class="ph-drop" data-action="photo-new" data-sid="${s.id}">${icon("camera")}<span class="strong">Анхны зургаа оруулаарай</span><span class="muted small">Gallery-гаас сонгох эсвэл утсаараа шууд авах</span></button>`}</div>
+    </section>`;
+  }
+  /** Даалгаврын мөрөнд: багшийн жишээ зураг + тухайн өдрийн гүйцэтгэлийн зураг, «зураг хавсаргах» товч */
+  function taskPhotoStrip(t, date) {
+    if (!db.photoFeature || !state.user) return "";
+    const list = db.photos.filter((p) => p.task_id === t.id && (p.kind === "material" || p.log_date === date))
+      .sort((a, b) => (a.kind === "material" ? 0 : 1) - (b.kind === "material" ? 0 : 1) || String(b.created_at).localeCompare(String(a.created_at)));
+    const canAdd = (state.user.role === "student" || state.user.role === "guardian") && date === today();
+    if (!list.length && !canAdd) return "";
+    const ids = list.map((p) => p.id).join(",");
+    return `<div class="task-photos">${list.slice(0, 4).map((p) => `<button type="button" class="tp-thumb${p.kind === "material" ? " ex" : ""}" data-action="photo-open" data-id="${p.id}" data-list="${ids}"
+        aria-label="${p.kind === "material" ? "Багшийн жишээ зураг" : "Гүйцэтгэлийн зураг"}: ${esc(t.title)}"><span class="ph-media">${photoImg(p.thumb_path || p.storage_path, "")}</span>${p.kind === "material" ? '<span class="tp-ex">Жишээ</span>' : ""}</button>`).join("")}
+      ${list.length > 4 ? `<span class="muted xs num">+${list.length - 4}</span>` : ""}
+      ${canAdd ? `<button type="button" class="tp-add" id="tpa-${t.id}" data-action="photo-new" data-sid="${t.student_id}" data-task="${t.id}" aria-label="${esc(t.title)}: зураг хавсаргах">${icon("camera", "sm")}<span>Зураг</span></button>` : ""}
+    </div>`;
+  }
+  const taskPhotoCount = (t) => { const n = db.photos.filter((p) => p.task_id === t.id && p.kind === "material").length; return n ? ` · ${n} жишээ зураг` : ""; };
+  /** Багшийн өдрийн дэлгэрэнгүйд: тухайн өдөр оруулсан зураг */
+  function dayPhotos(s, d) {
+    if (!db.photoFeature) return "";
+    const list = photosOf(s.id).filter((p) => p.log_date === d && p.kind !== "material");
+    if (!list.length) return "";
+    return `<section class="card"><div class="card-head"><div><h2>Энэ өдрийн зураг</h2><p>${list.length} зураг · сурагч, эцэг эх оруулсан</p></div>
+      <a class="btn btn-ghost btn-sm" href="#/t/student/${s.id}?tab=photos">Цомог</a></div>
+      <div class="album-body">${photoGrid(list, { sm: true })}</div></section>`;
+  }
+  function tPhotos(s) {
+    return `<div class="stack">${photoAlbum(s, { sub: "Сурагчийн бүтээл, даалгаврын зураг, эцэг эхийн зураг. Та даалгаврын жишээ, материал оруулж, сурагчийн зурагт зөвлөмж бичнэ." })}</div>`;
+  }
+  function viewStudentPhotos() {
+    const s = db.students.find((x) => x.id === state.user.id);
+    if (!s) return `<div class="card">${empty("Сурагчийн бүртгэл олдсонгүй")}</div>`;
+    return `${pageHead("Миний зургууд", "", "Хийсэн ажил, зурсан зураг, бүтээлээ оруулаарай. Багш, эцэг эх тань харна. Зураг оруулахад оноо нэмэгдэхгүй.")}${photoAlbum(s)}`;
+  }
+  function viewParentPhotos(params) {
+    const kids = myStudents(), child = kids.find((k) => k.id === params.get("c")) || kids[0];
+    if (!child) return noChild();
+    return `${childPicker(kids, child, "/p/photos")}${pageHead("Зургийн цомог", child.full_name, "Хүүхдийн бүтээл, даалгаврын зураг, багшийн материал. Таны оруулсан зураг багш, хүүхдэд харагдана.")}${photoAlbum(child)}`;
+  }
+
+  function photoViewer() {
+    const v = ui.viewer;
+    if (!v) return "";
+    const p = db.photos.find((x) => x.id === v.id);
+    if (!p) return "";
+    const list = v.list.filter((id) => db.photos.some((x) => x.id === id)), i = list.indexOf(p.id);
+    const prev = i > 0 ? list[i - 1] : null, next = i >= 0 && i < list.length - 1 ? list[i + 1] : null;
+    const task = p.task_id && db.tasks.find((t) => t.id === p.task_id), s = getStudent(p.student_id);
+    const cs = commentsOf(p.id), mine = p.uploader_id === state.user.id, canComment = state.user.role === "teacher";
+    const ck = `pc:${p.id}`, edited = p.updated_at && p.created_at && new Date(p.updated_at) - new Date(p.created_at) > 60000;
+    const when = new Date(p.created_at), time = when.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: TZ });
+    return `<div class="scrim viewer-scrim" data-action="photo-close" data-self="1">
+      <div class="dialog viewer" role="dialog" aria-modal="true" aria-labelledby="pv-h">
+        <div class="viewer-top">
+          <div class="grow"><p class="strong" id="pv-h">${PHOTO_KINDS[p.kind] || "Зураг"}</p>${list.length > 1 ? `<p class="muted xs num">${i + 1} / ${list.length}</p>` : ""}</div>
+          <button type="button" class="icon-btn" data-action="photo-zoom" aria-pressed="${!!v.zoom}" aria-label="${v.zoom ? "Дэлгэцэнд багтаах" : "Бүтэн хэмжээгээр харах"}">${icon("zoom")}</button>
+          <button type="button" class="icon-btn" data-action="photo-close" data-dlg-focus aria-label="Хаах">${icon("x")}</button>
+        </div>
+        <div class="viewer-stage">
+          <div class="viewer-media${v.zoom ? " zoomed" : ""}"><span class="ph-media">${photoImg(p.storage_path, photoAlt(p), "full")}</span></div>
+          <div class="vm-error" role="alert"><p>Зураг ачаалж чадсангүй.</p><button type="button" class="btn btn-secondary btn-sm" data-action="photo-retry" data-path="${esc(p.storage_path)}">Дахин оролдох</button></div>
+          ${prev ? `<button type="button" class="icon-btn vnav prev" data-action="photo-go" data-id="${prev}" aria-label="Өмнөх зураг">${icon("chevLeft")}</button>` : ""}
+          ${next ? `<button type="button" class="icon-btn vnav next" data-action="photo-go" data-id="${next}" aria-label="Дараагийн зураг">${icon("chevRight")}</button>` : ""}
+        </div>
+        <div class="viewer-info">
+          ${p.description ? `<p class="vi-desc">${esc(p.description)}</p>` : ""}
+          <dl class="facts vi-facts">
+            <dt>Оруулсан</dt><dd>${esc(p.uploader_name || "—")} · ${ROLE_NAME[p.uploader_role] || ""}</dd>
+            <dt>Ангилал</dt><dd>${PHOTO_KINDS[p.kind] || "—"}</dd>
+            <dt>Огноо</dt><dd>${formatLong(dateOfTs(p.created_at))}, ${time}${edited ? " · засварласан" : ""}</dd>
+            ${state.user.role !== "student" && s ? `<dt>Сурагч</dt><dd>${esc(s.full_name)}</dd>` : ""}
+            <dt>Даалгавар</dt><dd>${task ? esc(task.title) : "—"}</dd>
+          </dl>
+          ${mine ? `<div class="row vi-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="photo-edit" data-id="${p.id}">${icon("pencil", "sm")}Засах, солих</button>
+            <button type="button" class="btn btn-ghost btn-sm danger-text" data-action="photo-ask-delete" data-id="${p.id}">${icon("trash", "sm")}Устгах</button></div>` : ""}
+          <div class="vi-comments">
+            <p class="strong">Багшийн зөвлөмж${cs.length ? ` <span class="muted num">${cs.length}</span>` : ""}</p>
+            ${cs.length ? `<ul class="vi-clist">${cs.map((c) => `<li><div class="row between" style="gap:8px"><p class="muted xs">${esc(c.author_name || ROLE_NAME[c.author_role])} · ${formatShort(dateOfTs(c.created_at))}</p>
+              ${c.author_id === state.user.id ? `<button type="button" class="icon-btn danger sm-btn" data-action="pcomment-del" data-id="${c.id}" aria-label="Сэтгэгдэл устгах" ${dis("pcdel")}>${icon("trash", "sm")}</button>` : ""}</div>
+              <p class="vi-body">${esc(c.body)}</p></li>`).join("")}</ul>`
+              : `<p class="muted small" style="margin-top:4px">${canComment ? "Сурагчид зөвлөмж, сэтгэгдэл үлдээгээрэй." : "Одоогоор зөвлөмж бичигдээгүй."}</p>`}
+            ${ui.status.pcdel && ui.status.pcdel.ok === false ? errorAlert(ui.status.pcdel.text) : ""}
+            ${canComment ? `<form class="form vi-cform" data-form="pcomment" data-id="${p.id}" novalidate>
+              <label class="sr-only" for="pcf-${p.id}">Зөвлөмж бичих</label>
+              <textarea class="input" id="pcf-${p.id}" name="body" data-draft="${ck}" maxlength="500" rows="2" placeholder="Жишээ нь: Сайн хийжээ! Дараагийн удаа…">${esc(draft(ck, ""))}</textarea>
+              <div class="form-foot">${saveStatus(ck)}<button type="submit" class="btn btn-primary btn-sm" ${dis(ck)}>Илгээх</button></div></form>` : ""}
+          </div>
+        </div>
+      </div></div>`;
+  }
+
+  function closeUpload() {
+    if (ui.upload && ui.upload.preview) { try { URL.revokeObjectURL(ui.upload.preview); } catch (e) { /* ignore */ } }
+    ui.upload = null; clearDrafts("up:");
+  }
+  function openUpload({ sid, taskId = null, editId = null }) {
+    closeUpload();
+    const ep = editId && db.photos.find((p) => p.id === editId);
+    ui.upload = { sid, taskId: ep ? ep.task_id : taskId, editId, file: null, preview: "", busy: false, pct: 0, stage: "", err: "",
+      kind: ep ? ep.kind : taskId ? "task" : "work", desc: ep ? ep.description : "" };
+  }
+  function setUploadProgress(frac, stage) {
+    const u = ui.upload; if (!u) return;
+    u.pct = Math.max(0, Math.min(100, Math.round(frac * 100))); if (stage) u.stage = stage;
+    const bar = app.querySelector(".up-progress .progress > div"), txt = app.querySelector(".up-progress .up-stage"), pr = app.querySelector(".up-progress .progress");
+    if (bar) bar.style.width = u.pct + "%";
+    if (pr) pr.setAttribute("aria-valuenow", u.pct);
+    if (txt) txt.textContent = `${u.stage} ${u.pct}%`;
+  }
+  function photoUploadDialog() {
+    const u = ui.upload;
+    if (!u) return "";
+    const role = state.user.role, ep = u.editId && db.photos.find((p) => p.id === u.editId);
+    if (u.editId && !ep) return "";
+    const kids = role === "teacher" && !ep ? myStudents() : [];
+    const picked = kids.length ? kids.filter((k) => draft(`up:st:${k.id}`, k.id === u.sid)).map((k) => k.id) : [u.sid];
+    const one = picked.length === 1 ? picked[0] : null;
+    const tasks = one ? tasksOf(one).concat(ep && ep.task_id && !tasksOf(one).some((t) => t.id === ep.task_id) ? db.tasks.filter((t) => t.id === ep.task_id) : []) : [];
+    const taskVal = draft("up:task", u.taskId || "");
+    const kindVal = STUDENT_KINDS.find((k) => draft(`up:kind:${k}`, u.kind === k)) || "work";
+    const s = getStudent(u.sid);
+    const descPh = role === "teacher" ? "Жишээ нь: Ингэж хийгээрэй. Үсгээ цэвэрхэн бичнэ." : role === "guardian" ? "Жишээ нь: Гэртээ хамт уншсан" : "Юу хийснээ товч бичээрэй";
+    const pick = (label, ic, capture) => `<label class="btn btn-secondary up-pick${u.busy ? " is-disabled" : ""}">${icon(ic, "sm")}${label}
+      <input type="file" accept="image/*"${capture ? ' capture="environment"' : ""} data-photo-input class="up-input" ${u.busy ? "disabled" : ""}></label>`;
+    return `<div class="scrim up-scrim" data-action="photo-cancel" data-self="1">
+      <div class="dialog up-dialog" role="dialog" aria-modal="true" aria-labelledby="up-h">
+        <div class="row between" style="flex-wrap:nowrap"><h2 id="up-h">${ep ? "Зураг засах" : "Зураг оруулах"}</h2>
+          <button type="button" class="icon-btn" data-action="photo-cancel" data-dlg-focus aria-label="Хаах" ${u.busy ? "disabled" : ""}>${icon("x")}</button></div>
+        <p class="muted small" style="margin-top:2px">${esc(role === "student" ? "Багш, эцэг эх тань харна" : (s ? s.full_name : ""))}${role === "teacher" && !ep ? "" : ""}</p>
+        <form class="form" data-form="photo" novalidate style="margin-top:16px;gap:16px">
+          <div class="up-file">
+            ${u.preview ? `<img class="up-preview" src="${esc(u.preview)}" alt="Сонгосон зураг">`
+              : ep ? `<span class="ph-media up-preview-wrap">${photoImg(ep.thumb_path || ep.storage_path, "Одоогийн зураг", "up-preview")}</span>` : ""}
+            ${u.file ? `<p class="muted xs up-fname">${esc(u.file.name || "Зураг")} · ${(u.file.size / 1048576).toFixed(1)} MB</p>` : ""}
+            <div class="up-picks">${pick(u.file || ep ? (ep && !u.file ? "Зураг солих" : "Өөр зураг") : "Зураг сонгох", "image", false)}${pick("Камер", "camera", true)}</div>
+            <p class="hint">JPG, PNG, WEBP, GIF · 25 MB хүртэл. Илгээхийн өмнө автоматаар жижигрүүлнэ.</p>
+          </div>
+          ${kids.length > 1 ? `<fieldset class="up-fs"><legend class="label">Аль сурагчид</legend><div class="row">${kids.map((k) =>
+            `<label class="choice"><input type="checkbox" name="students" value="${k.id}" data-draft="up:st:${k.id}" data-up-refresh ${picked.includes(k.id) ? "checked" : ""} ${u.busy ? "disabled" : ""}><span>${esc(k.full_name)}</span></label>`).join("")}</div></fieldset>`
+            : kids.length === 1 ? `<input type="hidden" name="students" value="${kids[0].id}">` : ""}
+          ${role === "student" ? `<fieldset class="up-fs"><legend class="label">Ямар зураг вэ?</legend><div class="row">${STUDENT_KINDS.map((k) =>
+            `<label class="choice"><input type="radio" name="kind" value="${k}" data-draft="up:kind:${k}" ${kindVal === k ? "checked" : ""} ${u.busy ? "disabled" : ""}><span>${PHOTO_KINDS[k]}</span></label>`).join("")}</div></fieldset>` : ""}
+          ${one ? field(role === "teacher" ? "Аль даалгаварт (жишээ, материал)" : "Холбогдох даалгавар", "up-task",
+            `<select class="input" id="up-task" name="task" data-draft="up:task" ${u.busy ? "disabled" : ""}><option value="">Даалгаваргүй</option>${tasks.map((t) =>
+              `<option value="${t.id}" ${taskVal === t.id ? "selected" : ""}>${esc(t.title)}</option>`).join("")}</select>`, { hint: tasks.length ? "Заавал биш" : "Энэ сурагчид идэвхтэй даалгавар алга" })
+            : `<p class="hint">Олон сурагчид нэг дор оруулахад даалгавартай холбохгүй.</p>`}
+          ${field("Тайлбар", "up-desc", `<textarea class="input" id="up-desc" name="description" data-draft="up:desc" maxlength="500" rows="3" placeholder="${descPh}" ${u.busy ? "disabled" : ""}>${esc(draft("up:desc", u.desc))}</textarea>`)}
+          ${u.busy ? `<div class="up-progress" role="status">${progressBar(u.pct, "Илгээж байна")}<p class="muted small up-stage">${esc(u.stage)} ${u.pct}%</p></div>` : ""}
+          ${u.err ? errorAlert(u.err) : ""}
+          <div class="form-foot end">
+            <button type="button" class="btn btn-secondary" data-action="photo-cancel" ${u.busy ? "disabled" : ""}>Болих</button>
+            <button type="submit" class="btn btn-primary" ${u.busy || (!ep && !u.file) ? "disabled" : ""}>${u.busy ? '<span class="spinner sm" aria-hidden="true"></span>' : ""}${ep ? "Хадгалах" : "Оруулах"}</button>
+          </div>
+        </form>
+      </div></div>`;
+  }
+  const toastHtml = () => (ui.toast ? `<div class="toast" role="status">${icon("checkCircle", "sm")}${esc(ui.toast.text)}</div>` : "");
+  let toastTimer = null;
+  function showToast(text) {
+    ui.toast = { text }; clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { ui.toast = null; captureDrafts(); render(); }, 3500);
+  }
+
   /* ---------- Устгахыг баталгаажуулах цонх ---------- */
   function confirmDialog() {
     const c = ui.confirm;
@@ -1272,29 +1943,38 @@
       let content;
       if (user.role === "student") {
         const m = path.match(/^\/s\/day\/(\d{4}-\d{2}-\d{2})$/);
-        content = path === "/s/rewards" ? viewStudentRewards()
+        content = path === "/s/photos" ? viewStudentPhotos()
+          : path === "/s/rewards" ? viewStudentRewards()
           : path === "/s/schedule" ? viewStudentSchedule()
           : path === "/s/history" ? viewStudentHistory()
           : viewStudentDay(m && m[1] <= today() ? m[1] : today());
       } else if (user.role === "teacher") {
+        const md = path.match(/^\/t\/student\/([\w-]+)\/day\/(\d{4}-\d{2}-\d{2})$/);
         const m = path.match(/^\/t\/student\/([\w-]+)$/);
-        content = m ? viewTeacherStudent(m[1], params.get("tab") || "overview") : path === "/t/parents" ? viewTeacherParents(params) : viewTeacherHome();
+        content = md ? viewTeacherDay(md[1], md[2]) : m ? viewTeacherStudent(m[1], params.get("tab") || "overview", params) : path === "/t/parents" ? viewTeacherParents(params) : viewTeacherHome();
       } else {
-        content = path === "/p/week" ? viewParentWeek(params) : path === "/p/tasks" ? viewParentTasks(params) : viewParentToday(params);
+        content = path === "/p/week" ? viewParentWeek(params) : path === "/p/tasks" ? viewParentTasks(params) : path === "/p/photos" ? viewParentPhotos(params) : viewParentToday(params);
       }
-      app.innerHTML = shell(user, path, content + confirmDialog());
+      app.innerHTML = shell(user, path, content + photoViewer() + photoUploadDialog() + confirmDialog() + toastHtml());
     }
     if (focusedId) { const el = document.getElementById(focusedId); if (el) el.focus({ preventScroll: true }); }
-    const dlg = app.querySelector(".dialog");
-    if (dlg && !dlg.contains(document.activeElement)) document.getElementById("dlg-cancel")?.focus();
+    const dlgs = app.querySelectorAll(".dialog"), dlg = dlgs[dlgs.length - 1];
+    if (dlg && !dlg.contains(document.activeElement)) (dlg.querySelector("#dlg-cancel, [data-dlg-focus]") || dlg).focus?.();
+    document.body.classList.toggle("no-scroll", !!(ui.viewer || ui.upload));
+    hydratePhotos();
   }
 
+  // Долоо хоног солих, «Үзүүлэлт» нээх зэрэгт (зам, таб хэвээр) хуудсыг дээш гүйлгэхгүй
+  const viewKey = () => { const { path, params } = route(); return path + "|" + (params.get("tab") || ""); };
+  let lastViewKey = viewKey();
   window.addEventListener("hashchange", () => {
     captureDrafts();
-    ui.status = {}; ui.errors = {}; ui.editing = null; ui.pickReward = null; ui.confirm = null;
+    ui.status = {}; ui.errors = {}; ui.editing = null; ui.pickReward = null; ui.confirm = null; ui.viewer = null;
+    if (ui.upload && !ui.upload.busy) closeUpload();
     if (!location.hash.includes("tab=schedule")) ui.schedule = null;
+    const k = viewKey(), same = k === lastViewKey; lastViewKey = k;
     render();
-    try { window.scrollTo(0, 0); } catch (e) { /* ignore */ }
+    if (!same) { try { window.scrollTo(0, 0); } catch (e) { /* ignore */ } }
   });
 
   /* ---- товч ---- */
@@ -1366,10 +2046,32 @@
       case "close-confirm": if (!busy("confirm")) { ui.confirm = null; delete ui.status.confirm; render(); } break;
       case "do-confirm": {
         const c = ui.confirm; if (!c) break;
-        await run("confirm", () => (c.kind === "task" ? api.deleteTask(c.id) : api.deleteParentTask(c.id)), { onOk: () => { ui.confirm = null; } });
+        const fn = c.kind === "task" ? () => api.deleteTask(c.id)
+          : c.kind === "photo" ? async () => { const p = db.photos.find((x) => x.id === c.id); if (!p) return; await api.deletePhoto(p); }
+          : () => api.deleteParentTask(c.id);
+        await run("confirm", fn, { onOk: () => { ui.confirm = null; if (c.kind === "photo") { ui.viewer = null; showToast("Зураг устгагдлаа"); } } });
         if (!ui.confirm) delete ui.status.confirm;
         render(); break;
       }
+      /* ---- зураг ---- */
+      case "photo-new":
+        if (!db.photoFeature) break;
+        openUpload({ sid: el.dataset.sid, taskId: el.dataset.task || null });
+        if (state.user.role === "teacher") ui.drafts[`up:st:${el.dataset.sid}`] = true;
+        render(); break;
+      case "photo-cancel": if (ui.upload && !ui.upload.busy) { closeUpload(); render(); } break;
+      case "photo-filter": ui.photoFilter[el.dataset.sid] = el.dataset.f; render(); break;
+      case "photo-open": ui.viewer = { id, list: (el.dataset.list || id).split(","), zoom: false }; delete ui.status.pcdel; render(); break;
+      case "photo-go": if (ui.viewer) { ui.viewer.id = id; ui.viewer.zoom = false; delete ui.status.pcdel; render(); } break;
+      case "photo-retry": { const p = el.dataset.path; urlFailed.delete(p); urlCache.delete(p); render(); break; }
+      case "photo-zoom": if (ui.viewer) { ui.viewer.zoom = !ui.viewer.zoom; render(); } break;
+      case "photo-close": ui.viewer = null; render(); break;
+      case "photo-edit": { const p = db.photos.find((x) => x.id === id); if (!p) break; ui.viewer = null; openUpload({ sid: p.student_id, editId: id }); render(); break; }
+      case "photo-ask-delete":
+        ui.confirm = { kind: "photo", id, title: "Зургийг устгах уу?", text: "Зураг, тайлбар, багшийн зөвлөмж бүгд устана. Буцаах боломжгүй." };
+        delete ui.status.confirm; render(); break;
+      case "pcomment-del": await run("pcdel", () => api.deletePhotoComment(id), { reload: false, onOk: () => {} }); await refreshPhotos().catch(() => {}); render(); break;
+
       case "pt-archive": { const t = db.parent_tasks.find((x) => x.id === id); await run("ptToggle", () => api.updateParentTask(id, { active: !t.active })); break; }
       case "presp-toggle": {
         const r = parentResp(id), done = !(r && r.done), before = db.parent_responses.slice();
@@ -1500,6 +2202,49 @@
         break;
       }
 
+      case "photo": {
+        const u = ui.upload;
+        if (!u || u.busy) break;
+        const role = state.user.role, ep = u.editId && db.photos.find((p) => p.id === u.editId);
+        const targets = role === "teacher" && !ep ? fd.getAll("students") : [u.sid];
+        const description = str("description"), taskId = targets.length === 1 ? fd.get("task") || null : null;
+        if (!targets.length) { u.err = "Ядаж нэг сурагч сонгоно уу."; render(); break; }
+        if (!ep && !u.file) { u.err = "Эхлээд зураг сонгоно уу."; render(); break; }
+        if (description.length > 500) { u.err = "Тайлбар 500 тэмдэгтээс хэтэрсэн байна."; render(); break; }
+        const fields = { description, task_id: taskId };
+        if (role === "student") fields.kind = fd.get("kind") || "work";
+        u.busy = true; u.err = ""; u.pct = 0; u.stage = u.file ? "Зургийг бэлтгэж байна…" : "Хадгалж байна…"; render();
+        let doneN = 0;
+        try {
+          const prepared = u.file ? await prepareImage(u.file) : null;
+          if (prepared) setUploadProgress(0.05, "Илгээж байна…");
+          if (ep) await api.updatePhoto(ep, fields, prepared, (f) => setUploadProgress(0.05 + f * 0.9, "Илгээж байна…"));
+          else for (const sid of targets) {
+            await api.uploadPhoto(sid, fields, prepared, (f) => setUploadProgress(0.05 + ((doneN + f) / targets.length) * 0.9, targets.length > 1 ? `Илгээж байна (${doneN + 1}/${targets.length})…` : "Илгээж байна…"));
+            doneN++;
+          }
+          setUploadProgress(1, "Хадгалж байна…");
+          await refreshPhotos();
+          const n = targets.length;
+          closeUpload();
+          showToast(ep ? (prepared ? "Зураг солигдлоо" : "Өөрчлөлт хадгалагдлаа") : n > 1 ? `${n} сурагчид зураг орлоо` : "Зураг амжилттай орлоо");
+        } catch (e) {
+          if (ui.upload) {
+            ui.upload.busy = false;
+            ui.upload.err = (doneN ? `${doneN}/${targets.length} сурагчид орсон. Үлдсэнд: ` : "") + friendlyError(e);
+          }
+          if (doneN) await refreshPhotos().catch(() => {});
+        }
+        render(); break;
+      }
+
+      case "pcomment": {
+        const id = f.dataset.id, k = `pc:${id}`, body = String(ui.drafts[k] ?? "").trim();
+        if (!body) break;
+        await run(k, async () => { await api.addPhotoComment(id, body); await refreshPhotos(); }, { reload: false, onOk: () => { delete ui.drafts[k]; } });
+        break;
+      }
+
       case "presp": {
         const id = f.dataset.id, k = `pr:${id}`, comment = String(ui.drafts[k] ?? "").trim();
         await run(k, () => api.saveParentResponse(id, { comment }), { onOk: () => delete ui.drafts[k] });
@@ -1524,21 +2269,50 @@
     if (!el.matches || !el.matches("input:not([type=checkbox]):not([type=radio]), textarea, select") || window.innerWidth >= 1024) return;
     setTimeout(() => { try { el.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) { /* ignore */ } }, 300);
   });
+  // Зураг сонгосон даруйд: шалгаж, урьдчилж харуулна (файлыг санах ойд хадгална, дахин зурахад алдагдахгүй)
+  document.addEventListener("change", (ev) => {
+    const el = ev.target;
+    if (!app.contains(el)) return;
+    if (el.matches("[data-photo-input]") && ui.upload && !ui.upload.busy) {
+      const f = el.files && el.files[0];
+      if (!f) return;
+      captureDrafts();
+      const bad = checkPhotoFile(f);
+      if (bad) { ui.upload.err = bad; render(); return; }
+      if (ui.upload.preview) { try { URL.revokeObjectURL(ui.upload.preview); } catch (e) { /* ignore */ } }
+      ui.upload.file = f; ui.upload.err = "";
+      try { ui.upload.preview = URL.createObjectURL(f); } catch (e) { ui.upload.preview = ""; }
+      render();
+    } else if (el.matches("[data-up-refresh]")) { captureDrafts(); render(); }
+  });
   document.addEventListener("input", (ev) => {
     if (ev.target.id === "login-id") ui.loginId = ev.target.value;
     if (ev.target.id === "login-pw") ui.loginPw = ev.target.value;
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && ui.pickReward && !busy("reward")) { ui.pickReward = null; render(); }
-    if (ev.key === "Escape" && ui.confirm && !busy("confirm")) { ui.confirm = null; delete ui.status.confirm; render(); }
+    if (ev.key === "Escape" && ui.confirm && !busy("confirm")) { ui.confirm = null; delete ui.status.confirm; render(); return; }
+    if (ev.key === "Escape" && ui.upload && !ui.upload.busy) { closeUpload(); render(); return; }
+    if (ev.key === "Escape" && ui.viewer) { ui.viewer = null; render(); return; }
+    if (ui.viewer && !ui.confirm && (ev.key === "ArrowLeft" || ev.key === "ArrowRight") && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) {
+      const l = ui.viewer.list, i = l.indexOf(ui.viewer.id), j = ev.key === "ArrowLeft" ? i - 1 : i + 1;
+      if (j >= 0 && j < l.length) { ui.viewer.id = l[j]; ui.viewer.zoom = false; render(); }
+    }
   });
 
   // Өөр төхөөрөмж дээр хийсэн өөрчлөлтийг харуулахын тулд таб руу буцаж ирэхэд дахин ачаална
   let lastSync = Date.now(), lastDay = today();
   async function backgroundSync() {
-    if (state.phase !== "ready" || Object.values(ui.status).some((s) => s && s.saving) || ui.pending.size) return;
-    try { await loadData(); lastSync = Date.now(); captureDrafts(); render(); } catch (e) { /* дараагийн удаа дахин оролдоно */ }
+    if (state.phase !== "ready" || Object.values(ui.status).some((s) => s && s.saving) || ui.pending.size || (ui.upload && ui.upload.busy)) return;
+    try { await loadData(); lastSync = Date.now(); captureDrafts(); render(); cleanupTrash(); } catch (e) { /* дараагийн удаа дахин оролдоно */ }
   }
+  // Шинэ зураг, зөвлөмжийг 45 секунд тутам шалгана (бусдын оруулсан зураг удахгүй харагдана). Өөрчлөгдсөн үед л дахин зурна.
+  setInterval(async () => {
+    if (document.hidden || state.phase !== "ready" || !db.photoFeature || ui.upload || Object.values(ui.status).some((s) => s && s.saving)) return;
+    const before = photoSig();
+    try { await refreshPhotos(); } catch (e) { return; }
+    if (photoSig() !== before) { captureDrafts(); render(); }
+  }, 45000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - lastSync > 30000) backgroundSync(); });
   setInterval(() => { if (today() !== lastDay) { lastDay = today(); backgroundSync(); } }, 60000);
 
